@@ -24,7 +24,7 @@ import webview
 from config import APP_VERSION, BASE_DIR, SOURCES, detect_source, load_settings, save_settings, logger
 from database import DB
 from downloader import Downloader
-from utils import check_internet, update_ytdlp
+from utils import check_internet, update_ytdlp, classify_failure_reason
 import updater
 
 # ФИКС: в собранном .exe (--onefile) файлы из --add-data распаковываются
@@ -185,9 +185,10 @@ class Api:
             self._download_thread.start()
             threading.Thread(target=self._pump_queue, args=(gui_queue,), daemon=True).start()
         except Exception as e:
+            reason = classify_failure_reason(exc_texts=[str(e)])
             logger.exception("Failed to start download")
-            self._emit("log", f"❌ Ошибка запуска загрузки: {e}")
-            self._emit("done", {"ok": False, "canceled": False, "error": str(e)})
+            self._emit("log", f"❌ Не удалось начать загрузку — {reason}")
+            self._emit("done", {"ok": False, "canceled": False, "error": reason})
 
     def cancel_download(self):
         if self._downloader:

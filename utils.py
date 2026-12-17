@@ -112,6 +112,103 @@ def normalize_url(url: str) -> str:
     url = re.sub(r'://music\.youtube\.com', '://youtube.com', url)
     return url
 
+
+def classify_failure_reason(errors=(), exc_texts=(), rc=None, leftovers=()) -> str:
+    """Короткая понятная причина сбоя загрузки для лога в приложении.
+
+    Технические подробности (полный текст ошибок yt-dlp, rc, трассировки)
+    остаются в файле shiptones.log; в UI попадает только эта фраза.
+    """
+    parts = [str(x) for x in errors if x]
+    parts += [str(x) for x in exc_texts if x]
+    text = " ".join(parts).lower()
+
+    def has(*keys):
+        return any(k in text for k in keys)
+
+    if text:
+        if has("age-restricted", "age restricted", "confirm your age",
+               "inappropriate for some users", "age gate"):
+            return "ограничение по возрасту"
+        if has("private video", "this video is private", "video is private"):
+            return "видео приватное (доступ ограничен)"
+        if has("members-only", "members only", "join this channel",
+               "channel's members", "membership", "premium members",
+               "music premium", "premium exclusive"):
+            return "доступно только участникам канала"
+        if has("not available in your country", "not available in your region",
+               "geo-restrict", "geo restrict", "in your country"):
+            return "недоступно в вашем регионе"
+        if has("confirm you're not a bot", "confirm you are not a bot",
+               "not a bot", "sign in to confirm", "sign in to", "use --cookies",
+               "cookies-from-browser", "login required", "please sign in",
+               "sign in if you", "registered users", "authentication",
+               "requires login"):
+            return "YouTube требует вход или проверку (бот-защита)"
+        if has("page needs to be reloaded", "some android client", "sabr",
+               "signature solving failed", "challenge solving failed",
+               "nsig", "unable to solve", "n challenge", "player response"):
+            return "YouTube изменил защиту — попробуйте позже или обновите приложение"
+        if has("unable to extract", "failed to parse", "unexpected response"):
+            return "не удалось разобрать данные YouTube (возможно, нужно обновить приложение)"
+        if has("requested format is not available", "format is not available",
+               "no video formats found", "no formats found", "no suitable format"):
+            return "не найден подходящий аудиоформат"
+        if has("live event", "premieres in", "upcoming", "is live",
+               "live stream", "will begin", "premiere"):
+            return "прямой эфир или премьера (ещё недоступно)"
+        if has("copyright", "claimed by", "blocked the video"):
+            return "заблокировано правообладателем"
+        if has("drm", "digital rights"):
+            return "защищено DRM (скачивание запрещено)"
+        if has("http error 429", "too many requests", "rate limit",
+               "rate-limit"):
+            return "слишком много запросов — попробуйте позже"
+        if has("http error 403", "403: forbidden", "forbidden"):
+            return "YouTube запретил доступ (403)"
+        if has("http error 404", "404: not found"):
+            return "видео не найдено (404)"
+        if has("http error 5", "500: internal", "service unavailable",
+               "bad gateway"):
+            return "сервер YouTube временно недоступен"
+        if has("video unavailable", "this video is unavailable",
+               "video has been removed", "has been removed",
+               "account associated with this video has been terminated",
+               "no longer available", "deleted video",
+               "this video does not exist"):
+            return "видео недоступно (удалено или скрыто)"
+        if has("timed out", "timeout", "read operation timed out"):
+            return "превышено время ожидания"
+        if has("ssl", "eof occurred", "connection reset", "connection refused",
+               "connection aborted", "network is unreachable",
+               "name resolution", "getaddrinfo", "unable to download api page",
+               "urlopen error", "proxy", "no route to host", "network error"):
+            return "ошибка сети или соединения"
+        if has("fragment"):
+            return "не удалось скачать фрагменты трека"
+        if has("postprocessing", "ffmpeg", "conversion failed",
+               "error opening output", "invalid data found"):
+            return "ошибка конвертации или обработки файла"
+        if has("unsupported url", "is not a valid url", "invalid url",
+               "incomplete youtube id", "invalid video id"):
+            return "некорректная ссылка или ID"
+        if has("unable to download video data", "unable to download",
+               "download failed", "gave up after", "giving up after"):
+            return "ошибка загрузки данных с YouTube"
+        if has("no space left", "disk full", "not enough space"):
+            return "на диске недостаточно места"
+        if has("permission denied", "access is denied", "errno 13"):
+            return "нет прав на запись в папку назначения"
+        if has("file name too long", "filename too long", "errno 36"):
+            return "слишком длинное имя файла или пути"
+        if has("no such file or directory", "errno 2"):
+            return "папка или файл не найдены"
+
+    names = " ".join(str(x).lower() for x in leftovers if x)
+    if ".part" in names or "frag" in names:
+        return "загрузка оборвалась — остался недокачанный файл"
+    return "не удалось скачать (подробности в shiptones.log)"
+
 def hash_file_fast(path, chunk_size: int = 2 * 1024 * 1024):
     """Хэш начало+конец файла — защита от коллизий одинаковых заголовков"""
     from pathlib import Path

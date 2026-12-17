@@ -14,69 +14,38 @@ from yt_dlp.utils import DownloadCancelled
 
 from config import logger, js_runtime_ydl_opts
 from database import DB
-from utils import clean_filename, normalize_url
+from utils import clean_filename, normalize_url, classify_failure_reason
 
 
 class _YtDlpLogAdapter:
-    """Мост логов yt-dlp в лог приложения.
+    """Мост логов yt-dlp в ФАЙЛОВЫЙ лог приложения (shiptones.log).
 
-    yt-dlp с ``quiet``/``ignoreerrors`` не показывает причины ошибок. Если
-    передать объект в ``params['logger']``, все ``ERROR: …`` уходят в
-    ``logger.error``, а предупреждения — в ``logger.warning`` (см.
-    ``YoutubeDL.to_stderr``/``report_warning``), поэтому реальная причина
-    падения трека появляется в «Логе» вместо безликого «❌ Ошибка».
+    В UI-лог сообщения yt-dlp (warnings/errors, JS-рантайм, EJS, SABR,
+    «page needs to be reloaded» и т.п.) НЕ попадают — там только короткие
+    понятные строки по трекам. Полный текст ошибок сохраняется в файле,
+    а error-сообщения параллельно собираются в ``errors``, чтобы потом
+    определить короткую причину сбоя для пользователя.
     """
 
-    # Известный шум yt-dlp, который не требует действий пользователя:
-    # деprecation-предупреждения про JS-рантайм и сообщения про
-    # решатель челленджей (yt-dlp-ejs). yt-dlp сам делает ретраи
-    # с другим набором клиентов, а реальная причина падения трека
-    # и так попадает в «❌ Ошибка …» на уровне трека.
-    _NOISE_MARKERS = (
-        "js-runtimes",
-        "js runtime",
-        "javascript runtime",
-        "signature solving failed",
-        "challenge solving failed",
-        "some formats may be missing",
-        "yt-dlp-ejs",
-        "wiki/ejs",
-        "has been deprecated",
-    )
-
-    @classmethod
-    def _is_noise(cls, msg: str) -> bool:
-        low = msg.lower()
-        return any(marker in low for marker in cls._NOISE_MARKERS)
-
-    def __init__(self, log):
-        self._log = log
+    def __init__(self, errors=None):
+        self._errors = errors if isinstance(errors, list) else []
 
     def debug(self, msg):
-        # Сюда yt-dlp шлёт обычный прогресс/инфо — не засоряем лог.
+        # quiet=True в yt-dlp шлёт сюда обычные info-сообщения и прогресс —
+        # в файл их не тянем, чтобы лог не разрастался до мегабайтов.
         pass
 
     def info(self, msg):
         pass
 
     def warning(self, msg):
-        msg = str(msg)
-        # ffmpeg-шим на Android передаёт путь-маркер, которого нет на диске:
-        # это ожидаемое поведение, а не проблема.
-        if "does not exist! Continuing without ffmpeg" in msg:
-            return
-        # JS-рантайм/EJS-челленджи — известный шум, не показываем.
-        if self._is_noise(msg):
-            return
-        self._log(f"⚠️ yt-dlp: {msg[:300]}")
+        logger.warning("yt-dlp: %s", str(msg))
 
     def error(self, msg):
         msg = str(msg)
-        if "does not exist! Continuing without ffmpeg" in msg:
-            return
-        if self._is_noise(msg):
-            return
-        self._log(f"❌ yt-dlp: {msg[:400]}")
+        logger.error("yt-dlp: %s", msg)
+        if isinstance(self._errors, list):
+            self._errors.append(msg)
 
 
 
@@ -130,9 +99,8 @@ class YouTubeDownloader:
             'ignoreerrors': True,
             'quiet': True,
             'no_warnings': True,
-            # yt-dlp умеет отдавать ошибки только через logger: без него
-            # ignoreerrors+quiet полностью скрывают причину падения трека.
-            'logger': _YtDlpLogAdapter(self._log),
+            # Технические сообщения yt-dlp — только в файловый лог shiptones.log.
+            'logger': _YtDlpLogAdapter(),
             # Сетевой fallback решателя челленджей (GitHub-релизы yt-dlp-ejs),
             # если локальная версия пакета когда-нибудь разойдётся с yt-dlp.
             'remote_components': ['ejs:github'],
@@ -220,8 +188,24 @@ class YouTubeDownloader:
 
         return opts
 
+    @staticmethod
+    def _track_final_name(entry):
+        """Имя файла трека (как в папке) — для логов и ошибок воркеров."""
+        entry = entry or {}
+        artist = entry.get('artist') or entry.get('uploader') or 'Unknown Artist'
+        title = entry.get('track') or entry.get('title') or 'Без названия'
+        if " - " in title:
+            return clean_filename(title)
+        return clean_filename(f"{artist} - {title}")
+
     def download_track(self, entry, playlist_dir, quality):
-        """Скачивание одного трека"""
+        """Скачивание одного трека.
+
+        В UI-лог пишется ровно одна понятная строка по итогу трека:
+        скачан / уже есть в папке / не скачан + короткая причина.
+        Все технические подробности (yt-dlp, rc, попытки, трассировки)
+        уходят только в файловый лог shiptones.log.
+        """
         if self.parent.cancel_event.is_set():
             return
 
@@ -232,11 +216,7 @@ class YouTubeDownloader:
         artist = entry.get('artist') or entry.get('uploader') or 'Unknown Artist'
         title = entry.get('track') or entry.get('title') or 'Без названия'
         url = entry.get('webpage_url') or entry.get('url') or ''
-
-        if " - " in title:
-            final_name = clean_filename(title)
-        else:
-            final_name = clean_filename(f"{artist} - {title}")
+        final_name = self._track_final_name(entry)
 
         # Уникальность имени файла
         with self.parent.lock:
@@ -248,9 +228,11 @@ class YouTubeDownloader:
             self.parent.claimed_names.add(final_name)
 
         if not track_id and not url:
+            logger.warning(f"[{final_name}] нет ID и ссылки трека — пропуск")
             with self.parent.lock:
                 self.parent.stats["failed"] += 1
-                self.parent.failed_tracks.append((final_name, "Нет ID"))
+                self.parent.failed_tracks.append((final_name, "нет ссылки на трек"))
+            self._log(f"❌ {final_name} — нет ссылки на трек")
             self.parent.update_progress_bar()
             return
 
@@ -278,23 +260,26 @@ class YouTubeDownloader:
         if os.path.exists(file_path) and os.path.getsize(file_path) > 1024:
             with self.parent.lock:
                 self.parent.stats["skipped"] += 1
-            self._log(f"⏭ Уже есть: {final_name}")
+            logger.info(f"[{final_name}] уже есть в папке — пропуск: {file_path}")
+            self._log(f"⏭ {final_name} — уже есть в папке")
             self.parent.update_progress_bar()
             return
 
         # Информация из истории: трек уже скачивался ранее в другую папку —
-        # НЕ блокируем, просто помечаем в логе.
+        # НЕ блокируем, просто помечаем в файловом логе.
         if self.settings.get("smart_dedup") and DB.is_track_downloaded(url):
-            self._log(f"ℹ Уже в коллекции (качаю сюда): {final_name}")
+            logger.info(f"[{final_name}] уже есть в истории коллекции — качаю в целевую папку")
 
-        self._log(f"📥 Загрузка: {final_name}")
+        logger.info(f"[{final_name}] старт загрузки: {url or track_id} "
+                    f"(формат={self.settings.get('format', 'aac')}, качество={quality})")
 
         success = False
+        fail_reason = None
         if track_id:
             video_url = f"https://www.youtube.com/watch?v={track_id}"
-            success = self._try_download(video_url, quality, target_dir, final_name)
+            success, fail_reason = self._try_download(video_url, quality, target_dir, final_name)
         elif url:
-            success = self._try_download(url, quality, target_dir, final_name)
+            success, fail_reason = self._try_download(url, quality, target_dir, final_name)
 
         # КАК В v1.1.0 по результату: качаем ТОЛЬКО трек по прямой ссылке.
         # Поиск-фолбэк ytsearch1 отключён: он подставлял первый попавшийся
@@ -306,7 +291,8 @@ class YouTubeDownloader:
             with self.parent.lock:
                 self.parent.stats["downloaded"] += 1
                 self.parent.downloaded_files.append(file_path)
-            self._log(f"✅ Готово: {final_name}")
+            logger.info(f"[{final_name}] скачан: {file_path}")
+            self._log(f"✅ {final_name} — скачан")
             # file_done отправляется НЕ здесь, а из Downloader после встраивания
             # обложки и тегов (_process_tags_and_covers): иначе Android-бэкенд
             # копирует в «Загрузки» файл ещё без обложки.
@@ -315,17 +301,23 @@ class YouTubeDownloader:
                 DB.add_track(title, artist, "ytmusic", final_url, file_path)
             self.parent.gui_queue.put(("track_card", {"title": title, "artist": artist, "source": "ytmusic"}))
         elif self.parent.cancel_event.is_set():
-            pass
+            logger.info(f"[{final_name}] загрузка отменена пользователем")
         else:
+            reason = fail_reason or "не удалось скачать (подробности в shiptones.log)"
             with self.parent.lock:
                 self.parent.stats["failed"] += 1
-                self.parent.failed_tracks.append((final_name, "Не скачано"))
-            self._log(f"❌ Ошибка: {final_name}")
+                self.parent.failed_tracks.append((final_name, reason))
+            self._log(f"❌ {final_name} — {reason}")
 
         self.parent.update_progress_bar()
 
     def _try_download(self, url_or_query, quality, playlist_dir, final_name):
-        """Попытка скачать один трек"""
+        """Попытка скачать один трек.
+
+        Возвращает ``(success, short_reason)``: при неудаче short_reason —
+        короткая понятная причина для UI, а полные подробности (ошибки
+        yt-dlp, rc, попытки, трассировки) пишутся в shiptones.log.
+        """
         opts = self.get_ydl_opts(quality, playlist_dir, f"{final_name}.%(ext)s")
 
         # Определение расширения итогового файла (для "flac" — оригинальный webm)
@@ -338,17 +330,19 @@ class YouTubeDownloader:
 
         max_retries = 2
         last_rc = None
+        errors = []      # тексты ошибок yt-dlp — только для файла и классификации
+        exc_texts = []   # тексты исключений — только для файла и классификации
         for attempt in range(max_retries):
             if self.parent.cancel_event.is_set():
-                return False
+                return False, None
 
             # Вторая попытка — с дефолтным набором клиентов yt-dlp: если
-            # кастомный tv_samsung/visionos/web не подошёл (бот-проверка,
-            # изменившиеся требования YouTube), трек всё равно попробуем.
-            attempt_opts = opts
-            if attempt > 0 and 'extractor_args' in opts:
-                attempt_opts = dict(opts)
+            # кастомный набор не подошёл (бот-проверка, изменившиеся
+            # требования YouTube), трек всё равно попробуем.
+            attempt_opts = dict(opts)
+            if attempt > 0:
                 attempt_opts.pop('extractor_args', None)
+            attempt_opts['logger'] = _YtDlpLogAdapter(errors)
 
             try:
                 with yt_dlp.YoutubeDL(attempt_opts) as ydl:
@@ -356,7 +350,10 @@ class YouTubeDownloader:
             except DownloadCancelled:
                 break
             except Exception as e:
-                self._log(f"⚠ [{final_name}] {str(e)[:400]}")
+                exc_texts.append(str(e))
+                logger.warning(
+                    f"[{final_name}] исключение yt-dlp (попытка {attempt + 1}/{max_retries}): {e}",
+                    exc_info=True)
                 error_msg = str(e).lower()
                 if "timed out" in error_msg and attempt < max_retries - 1:
                     time.sleep(1)
@@ -365,17 +362,17 @@ class YouTubeDownloader:
                     break
 
             if os.path.exists(file_path) and os.path.getsize(file_path) > 1024:
-                return True
+                return True, None
             if last_rc not in (0, None):
-                self._log(f"⚠ [{final_name}] yt-dlp rc={last_rc} "
-                          f"(попытка {attempt + 1}/{max_retries})")
+                logger.warning(f"[{final_name}] yt-dlp rc={last_rc} "
+                               f"(попытка {attempt + 1}/{max_retries})")
 
         if os.path.exists(file_path) and os.path.getsize(file_path) > 1024:
-            return True
+            return True, None
 
-        # Диагностика: при ignoreerrors yt-dlp не бросает исключение, поэтому
-        # без этого в логе остаётся только «Ошибка». Показываем rc и остатки
-        # в папке — по ним видно, оборвалось ли скачивание/конвертация.
+        # Диагностика (только в файловый лог): при ignoreerrors yt-dlp не
+        # бросает исключение, поэтому по rc и остаткам в папке видно,
+        # оборвалось ли скачивание/конвертация.
         leftovers = []
         try:
             leftovers = sorted(n for n in os.listdir(playlist_dir)
@@ -384,10 +381,10 @@ class YouTubeDownloader:
             pass
         rc_text = last_rc if last_rc is not None else "—"
         if leftovers:
-            self._log(f"⚠ [{final_name}] файл не создан (rc={rc_text}); "
-                      f"в папке: {', '.join(leftovers[:5])}")
+            logger.warning(f"[{final_name}] файл не создан (rc={rc_text}); "
+                           f"в папке: {', '.join(leftovers[:5])}")
         else:
-            self._log(f"⚠ [{final_name}] файл не создан (rc={rc_text}), папка пуста")
+            logger.warning(f"[{final_name}] файл не создан (rc={rc_text}), папка пуста")
 
         for ext in [".webm", ".m4a", ".webp", ".jpg", ".part"]:
             temp = os.path.join(playlist_dir, f"{final_name}{ext}")
@@ -396,26 +393,41 @@ class YouTubeDownloader:
                     os.remove(temp)
                 except Exception:
                     pass
-        return False
+
+        if self.parent.cancel_event.is_set():
+            logger.info(f"[{final_name}] загрузка отменена пользователем")
+            return False, None
+
+        reason = classify_failure_reason(
+            errors=errors, exc_texts=exc_texts, rc=last_rc, leftovers=leftovers)
+        logger.warning(f"[{final_name}] итог: не скачан — {reason} "
+                       f"(rc={rc_text}, ошибок yt-dlp: {len(errors)}, "
+                       f"исключений: {len(exc_texts)})")
+        return False, reason
 
     def download(self, url, mode, target_folder, quality):
         """Основной метод загрузки с YouTube"""
         if not self.ffmpeg_path:
-            self._log("❌ FFmpeg не найден!")
+            logger.error("FFmpeg не найден — загрузка невозможна")
+            self._log("❌ FFmpeg не найден — скачивание невозможно")
             self.parent._finish(ok=False, error="FFmpeg не найден")
             return
 
         os.makedirs(target_folder, exist_ok=True)
 
         try:
-            self._log(" ShipTones: Получение информации (быстрый режим)...")
+            logger.info("Получение информации о треке/плейлисте (YouTube)...")
             url = normalize_url(url)
 
+            info_errors = []
             info_opts = {
                 'ignoreerrors': True,
                 'quiet': True,
                 'no_warnings': True,
                 'extract_flat': 'in_playlist',
+                # Ошибки/предупреждения yt-dlp — только в файловый лог,
+                # плюс собираем их для короткой причины в UI.
+                'logger': _YtDlpLogAdapter(info_errors),
                 # ФИКС плейлистов: playlistend=0 yt-dlp трактует как конец
                 # выборки на индексе 0 (срез "1:0" → пусто). "Без ограничения"
                 # — это None; 1 оставляем только для режима "Один трек".
@@ -436,7 +448,11 @@ class YouTubeDownloader:
                 info = ydl.extract_info(url, download=False)
 
             if not info:
-                self._log("❌ Не удалось получить информацию о треке/плейлисте")
+                reason = (classify_failure_reason(errors=info_errors) if info_errors
+                          else "не удалось получить данные (проверьте ссылку и интернет)")
+                logger.warning(f"Не удалось получить информацию: {reason}; "
+                               f"ошибки yt-dlp: {info_errors}")
+                self._log(f"❌ Не удалось получить информацию о треке/плейлисте — {reason}")
                 self.parent._finish(ok=False, error="Не удалось получить информацию")
                 return
 
@@ -456,7 +472,11 @@ class YouTubeDownloader:
                 valid_entries = valid_entries[:1]
 
             if not valid_entries:
-                self._log("❌ Нет доступных треков")
+                reason = (classify_failure_reason(errors=info_errors) if info_errors
+                          else "плейлист пуст или недоступен")
+                logger.warning(f"Нет доступных треков: {reason}; url={url}; "
+                               f"ошибки yt-dlp: {info_errors}")
+                self._log(f"❌ Нет доступных треков — {reason}")
                 self.parent._finish(ok=False, error="Нет доступных треков")
                 return
 
@@ -479,14 +499,16 @@ class YouTubeDownloader:
                 DB.save_playlist(playlist_title, url, "ytmusic", playlist_dir)
                 self.parent.gui_queue.put(("refresh_playlists", None))
             self._log(f"🎵 Всего треков: {self.parent.stats['total']}")
-            self._log(f" ShipTones: Запуск в {self.parent.max_workers} потока...")
+            logger.info(f"Запуск загрузки: потоков={self.parent.max_workers}, "
+                        f"треков={self.parent.stats['total']}, папка={playlist_dir}")
 
             with ThreadPoolExecutor(max_workers=self.parent.max_workers) as executor:
-                futures = []
+                futures = {}
                 for entry in valid_entries:
                     if self.parent.cancel_event.is_set():
                         break
-                    futures.append(executor.submit(self.download_track, entry, playlist_dir, quality))
+                    fut = executor.submit(self.download_track, entry, playlist_dir, quality)
+                    futures[fut] = entry
 
                 for future in as_completed(futures):
                     try:
@@ -494,8 +516,10 @@ class YouTubeDownloader:
                     except Exception as e:
                         with self.parent.lock:
                             self.parent.stats["failed"] += 1
-                        logger.exception("Download worker failed")
-                        self._log(f"❌ Ошибка потока: {e}")
+                        name = self._track_final_name(futures.get(future))
+                        logger.exception(f"Download worker failed [{name}]")
+                        reason = classify_failure_reason(exc_texts=[str(e)])
+                        self._log(f"❌ {name} — {reason}")
 
             # Обработка тегов и обложек
             self.parent._process_tags_and_covers(playlist_dir, valid_entries)
@@ -521,6 +545,7 @@ class YouTubeDownloader:
                 self.parent._finish(ok=True)
 
         except Exception as e:
-            self._log(f"❌ Ошибка: {e}")
+            reason = classify_failure_reason(exc_texts=[str(e)])
             logger.exception("Download failed")
-            self.parent._finish(ok=False, error=str(e))
+            self._log(f"❌ Не удалось выполнить загрузку — {reason}")
+            self.parent._finish(ok=False, error=reason)

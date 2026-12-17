@@ -12,7 +12,8 @@ from yt_dlp.utils import DownloadCancelled
 from config import DATA_DIR, HAS_MUTAGEN, HAS_PIL, logger
 from database import DB
 from utils import (clean_filename, normalize_url, find_ffmpeg,
-                   get_youtube_thumbnail_url, embed_car_friendly_cover)
+                   get_youtube_thumbnail_url, embed_car_friendly_cover,
+                   classify_failure_reason)
 from sources import get_downloader
 
 if HAS_MUTAGEN:
@@ -84,7 +85,8 @@ class Downloader:
 
     def _process_tags_and_covers(self, playlist_dir, entries):
         if not HAS_MUTAGEN or not HAS_PIL:
-            self._log("⚠️ Mutagen или Pillow не установлены. Пропуск обработки.")
+            logger.warning("Mutagen или Pillow не установлены — обработка обложек и тегов пропущена")
+            self._log("⚠️ Обложки и теги не обработаны — не хватает компонентов (подробности в shiptones.log)")
             for f in list(self.downloaded_files):
                 self._notify_file_done(f)
             return
@@ -98,7 +100,7 @@ class Downloader:
                 self._notify_file_done(f)
             return
 
-        self._log("🎨 ShipTones: Встраивание обложек для автомобильных магнитол...")
+        logger.info("Встраивание обложек и тегов для автомобильных магнитол...")
 
         video_ids_dict = {}
         info_by_title = {}
@@ -140,9 +142,11 @@ class Downloader:
                     if embed_car_friendly_cover(audio_file, thumb_url):
                         cover_ok = True
                     else:
-                        self._log(f"❌ Обложка не обработана: {os.path.basename(audio_file)}")
+                        logger.warning(f"Обложка не встроена: {audio_file}")
+                        self._log(f"⚠️ {os.path.basename(audio_file)} — обложка не встроена")
                 else:
-                    self._log(f"❌ Обложка не найдена (video_id): {os.path.basename(audio_file)}")
+                    logger.warning(f"Обложка не найдена (нет video_id): {audio_file}")
+                    self._log(f"⚠️ {os.path.basename(audio_file)} — обложка не найдена")
 
                 parts = name_clean.split(" - ", 1)
                 artist = parts[0].strip() if len(parts) > 1 else "Unknown Artist"
@@ -163,11 +167,12 @@ class Downloader:
                     tag_ok = self._write_tags(audio_file, file_ext.lower(), title, artist, extra) or False
                 except Exception as e:
                     logger.exception(f"Tag error for {audio_file}")
-                    self._log(f"⚠️ Ошибка тегов: {os.path.basename(audio_file)} — {str(e)[:50]}")
+                    self._log(f"⚠️ {os.path.basename(audio_file)} — не удалось записать теги")
 
             except Exception as e:
                 error = str(e)
-                self._log(f"⚠️ Ошибка обработки {name}: {str(e)[:50]}")
+                logger.exception(f"Ошибка обработки файла {name}")
+                self._log(f"⚠️ {name} — ошибка обработки файла (подробности в shiptones.log)")
 
             self._notify_file_done(audio_file)
             return cover_ok, tag_ok, error
@@ -236,9 +241,11 @@ class Downloader:
         try:
             with open(filename, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
-            self._log(f"📄 ShipTones: Отчёт сохранён")
+            logger.info(f"Отчёт сохранён: {filename}")
+            self._log("📄 ShipTones: Отчёт сохранён")
         except Exception as e:
-            self._log(f"⚠ Не сохранён отчёт: {e}")
+            logger.warning(f"Не сохранён отчёт: {e}", exc_info=True)
+            self._log("⚠️ Отчёт не сохранён (подробности в shiptones.log)")
 
     # ============================================================
     # ФИНИШ И ДИСПЕТЧЕР — вызываются из модулей sources/
@@ -349,9 +356,11 @@ class Downloader:
             source_downloader = get_downloader(source, self)
             source_downloader.download(url, mode, target_folder, quality)
         except ValueError as e:
+            logger.warning(f"Неизвестный источник: {source} ({e})")
             self._log(f"❌ Неизвестный источник: {source}")
             self._finish(ok=False, error=f"Неизвестный источник: {source}")
         except Exception as e:
-            self._log(f"❌ Ошибка источника {source}: {e}")
+            reason = classify_failure_reason(exc_texts=[str(e)])
             logger.exception("Source download failed")
-            self._finish(ok=False, error=str(e))
+            self._log(f"❌ Не удалось запустить загрузку — {reason}")
+            self._finish(ok=False, error=reason)

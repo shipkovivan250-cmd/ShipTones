@@ -13,8 +13,8 @@ from yt_dlp.utils import DownloadCancelled
 
 from config import logger, js_runtime_ydl_opts
 from database import DB
-from utils import clean_filename, normalize_url
-from .youtube_source import YouTubeDownloader
+from utils import clean_filename, normalize_url, classify_failure_reason
+from .youtube_source import YouTubeDownloader, _YtDlpLogAdapter
 
 
 class YouTubeMusicDownloader(YouTubeDownloader):
@@ -23,23 +23,28 @@ class YouTubeMusicDownloader(YouTubeDownloader):
     def download(self, url, mode, target_folder, quality):
         """Основной метод загрузки с YouTube Music"""
         if not self.ffmpeg_path:
-            self._log("❌ FFmpeg не найден!")
+            logger.error("FFmpeg не найден — загрузка невозможна (YouTube Music)")
+            self._log("❌ FFmpeg не найден — скачивание невозможно")
             self.parent._finish(ok=False, error="FFmpeg не найден")
             return
 
         os.makedirs(target_folder, exist_ok=True)
 
         try:
-            self._log("🎵 ShipTones: Получение информации о YouTube Music...")
+            logger.info("Получение информации о треке/плейлисте (YouTube Music)...")
             url = normalize_url(url)
             self.parent.start_time = time.time()
 
             # Специфичные настройки для YouTube Music
+            info_errors = []
             info_opts = {
                 'ignoreerrors': True,
                 'quiet': True,
                 'no_warnings': True,
                 'extract_flat': 'in_playlist',
+                # Ошибки/предупреждения yt-dlp — только в файловый лог,
+                # плюс собираем их для короткой причины в UI.
+                'logger': _YtDlpLogAdapter(info_errors),
                 # ФИКС плейлистов (регрессия после v1.1.0): playlistend=0 yt-dlp
                 # трактует как КОНЕЦ ВЫБОРКИ на индексе 0 (срез "1:0" → пусто),
                 # поэтому плейлист всегда давал "Нет доступных треков".
@@ -60,7 +65,11 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                 info = ydl.extract_info(url, download=False)
 
             if not info:
-                self._log("❌ Не удалось получить информацию о треке/плейлисте")
+                reason = (classify_failure_reason(errors=info_errors) if info_errors
+                          else "не удалось получить данные (проверьте ссылку и интернет)")
+                logger.warning(f"Не удалось получить информацию (YouTube Music): {reason}; "
+                               f"ошибки yt-dlp: {info_errors}")
+                self._log(f"❌ Не удалось получить информацию о треке/плейлисте — {reason}")
                 self.parent._finish(ok=False, error="Не удалось получить информацию")
                 return
 
@@ -82,7 +91,11 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                 valid_entries = valid_entries[:1]
 
             if not valid_entries:
-                self._log("❌ Нет доступных треков")
+                reason = (classify_failure_reason(errors=info_errors) if info_errors
+                          else "плейлист пуст или недоступен")
+                logger.warning(f"Нет доступных треков (YouTube Music): {reason}; url={url}; "
+                               f"ошибки yt-dlp: {info_errors}")
+                self._log(f"❌ Нет доступных треков — {reason}")
                 self.parent._finish(ok=False, error="Нет доступных треков")
                 return
 
@@ -105,14 +118,16 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                 DB.save_playlist(playlist_title, url, "ytmusic", playlist_dir)
                 self.parent.gui_queue.put(("refresh_playlists", None))
             self._log(f"🎵 Всего треков: {self.parent.stats['total']}")
-            self._log(f" ShipTones: Запуск в {self.parent.max_workers} потока...")
+            logger.info(f"Запуск загрузки (YouTube Music): потоков={self.parent.max_workers}, "
+                        f"треков={self.parent.stats['total']}, папка={playlist_dir}")
 
             with ThreadPoolExecutor(max_workers=self.parent.max_workers) as executor:
-                futures = []
+                futures = {}
                 for entry in valid_entries:
                     if self.parent.cancel_event.is_set():
                         break
-                    futures.append(executor.submit(self.download_track, entry, playlist_dir, quality))
+                    fut = executor.submit(self.download_track, entry, playlist_dir, quality)
+                    futures[fut] = entry
 
                 for future in as_completed(futures):
                     try:
@@ -120,8 +135,10 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                     except Exception as e:
                         with self.parent.lock:
                             self.parent.stats["failed"] += 1
-                        logger.exception("Download worker failed")
-                        self._log(f"❌ Ошибка потока: {e}")
+                        name = self._track_final_name(futures.get(future))
+                        logger.exception(f"Download worker failed [{name}]")
+                        reason = classify_failure_reason(exc_texts=[str(e)])
+                        self._log(f"❌ {name} — {reason}")
 
             # Обработка тегов и обложек
             self.parent._process_tags_and_covers(playlist_dir, valid_entries)
@@ -147,6 +164,7 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                 self.parent._finish(ok=True)
 
         except Exception as e:
-            self._log(f"❌ Ошибка: {e}")
+            reason = classify_failure_reason(exc_texts=[str(e)])
             logger.exception("Download failed")
-            self.parent._finish(ok=False, error=str(e))
+            self._log(f"❌ Не удалось выполнить загрузку — {reason}")
+            self.parent._finish(ok=False, error=reason)

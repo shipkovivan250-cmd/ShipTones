@@ -424,10 +424,11 @@ class Api:
         if not url or not str(url).strip():
             return {"error": "Введите ссылку"}
 
-        # Диагностика JS-рантайма (однократно за сессию, до старта таски) —
-        # без неё падение sig/n-челленджа видно как «Ошибка: …» без причины.
+        # Диагностика JS-рантайма (однократно за сессию) — только в файловый
+        # лог: в UI-логе пользователь должен видеть понятные строки по трекам,
+        # а не технические детали yt-dlp/ejs/quickjs.
         for diag_line in self._diagnose_js_runtime():
-            self._emit("log", diag_line)
+            logger.info(f"diag: {diag_line}")
 
         url = str(url).strip()
         fmt = (fmt or self._settings.get("format", "aac")).lower()
@@ -541,7 +542,7 @@ class Api:
             exported, names, errors = self._media_store_copy(paths)
         except Exception as e:  # Chaquopy/java недоступны — тихий выход в лог
             logger.warning(f"export to downloads failed: {e}")
-            self._emit("log", f"⚠️ Экспорт в Загрузки не удался: {e}")
+            self._emit("log", "⚠️ Не удалось сохранить треки в «Загрузки» (подробности в логе)")
             return
         if exported:
             msg = (f"📁 {Path(paths[0]).name}: сохранено в Загрузки/ShipTones"
@@ -552,7 +553,8 @@ class Api:
             self._emit("log", f"🔁 В Загрузках уже есть: {', '.join(names[:3])}"
                               + (f" +{len(names) - 3}" if len(names) > 3 else ""))
         if errors:
-            self._emit("log", f"⚠️ Не экспортировано: {'; '.join(errors[:2])}")
+            logger.warning(f"export to downloads errors: {'; '.join(errors[:5])}")
+            self._emit("log", f"⚠️ Не сохранено в Загрузки: {len(errors)} трек(ов) — подробности в логе")
 
     def _media_store_copy(self, paths):
         """Через MediaStore.Downloads (API 29+) — без разрешений и SAF."""
