@@ -188,6 +188,144 @@ class YouTubeDownloader:
             return clean_filename(title)
         return clean_filename(f"{artist} - {title}")
 
+    @staticmethod
+    def _norm_match_text(value):
+        """Нормализация названия/имени для строгого сравнения."""
+        text = str(value or "").lower().replace("ё", "е")
+        text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
+        return re.sub(r"\s+", " ", text).strip()
+
+    @classmethod
+    def _artist_core(cls, value):
+        """Имя исполнителя без служебных суффиксов Topic/VEVO."""
+        raw = str(value or "").lower().replace("ё", "е").strip()
+        raw = re.sub(r"\s*-\s*topic\s*$", "", raw).strip()
+        raw = re.sub(r"\s*[- ]?\s*vevo\s*$", "", raw).strip()
+        return cls._norm_match_text(raw)
+
+    @classmethod
+    def _verify_replacement_candidate(cls, entry, candidate):
+        """Строгая проверка: найденный ролик — тот же самый трек.
+
+        Должны совпасть нормализованное название, канал (по channel_id,
+        иначе по нормализованному имени исполнителя/канала) и длительность
+        (±2 с). Это отсекает каверы, ремиксы, sped up и чужие загрузки.
+        Возвращает (ok, короткая причина для файлового лога).
+        """
+        if not isinstance(entry, dict) or not isinstance(candidate, dict):
+            return False, "некорректные данные"
+        cid = str(candidate.get('id') or '')
+        old_id = str(entry.get('id') or '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{11}', cid):
+            return False, "некорректный ID"
+        if cid == old_id:
+            return False, "тот же недоступный ID"
+        if candidate.get('entries') is not None or candidate.get('_type') == 'playlist':
+            return False, "это плейлист, а не трек"
+        if candidate.get('live_status') in ('is_live', 'is_upcoming'):
+            return False, "прямой эфир или премьера"
+
+        exp_title = entry.get('title') or entry.get('track')
+        cand_title = candidate.get('title') or candidate.get('track')
+        exp_title_n = cls._norm_match_text(exp_title)
+        cand_title_n = cls._norm_match_text(cand_title)
+        if not exp_title_n or not cand_title_n or exp_title_n != cand_title_n:
+            return False, f"название не совпало ({cand_title!r} != {exp_title!r})"
+
+        exp_channel_id = str(entry.get('channel_id') or '')
+        cand_channel_id = str(candidate.get('channel_id') or '')
+        if exp_channel_id and cand_channel_id:
+            if exp_channel_id != cand_channel_id:
+                return False, "другой канал (channel_id не совпал)"
+        else:
+            exp_names = [entry.get(k) for k in ('artist', 'uploader', 'channel', 'creator')]
+            cand_names = [candidate.get(k) for k in ('artist', 'uploader', 'channel', 'creator')]
+            exp_full = {cls._norm_match_text(n) for n in exp_names if cls._norm_match_text(n)}
+            cand_full = {cls._norm_match_text(n) for n in cand_names if cls._norm_match_text(n)}
+            exp_cores = {cls._artist_core(n) for n in exp_names if cls._artist_core(n)}
+            cand_cores = {cls._artist_core(n) for n in cand_names if cls._artist_core(n)}
+            if not ((exp_full & cand_full) or (exp_cores & cand_cores)):
+                return False, "не совпал исполнитель/канал"
+
+        try:
+            exp_dur = float(entry.get('duration'))
+            cand_dur = float(candidate.get('duration'))
+        except (TypeError, ValueError):
+            return False, "нет длительности для сверки"
+        if exp_dur <= 0 or cand_dur <= 0:
+            return False, "нет длительности для сверки"
+        if abs(exp_dur - cand_dur) > 2.0:
+            return False, f"другая длительность ({cand_dur:g}с != {exp_dur:g}с)"
+
+        return True, "совпали название, канал и длительность"
+
+    @staticmethod
+    def _replacement_search_query(entry):
+        title = str(entry.get('title') or entry.get('track') or '').strip()
+        artist_raw = str(entry.get('artist') or entry.get('uploader')
+                         or entry.get('channel') or '').strip()
+        artist = re.sub(r"\s*-\s*topic\s*$", "", artist_raw, flags=re.I).strip()
+        artist = re.sub(r"\s*[- ]?\s*vevo\s*$", "", artist, flags=re.I).strip()
+        return f"{artist} {title}".strip()
+
+    @staticmethod
+    def _should_try_verified_replacement(reason):
+        """Нужно ли искать дубль: только при недоступности/защите ролика."""
+        text = str(reason or "").lower()
+        return any(k in text for k in (
+            "недоступно", "drm", "защит", "регион", "возраст",
+            "участник", "формат", "прямой эфир", "премьер",
+            "заблокировано", "не найдено",
+        ))
+
+    def _find_verified_replacement(self, entry, final_name):
+        """Поиск замены недоступному ролику со строгой проверкой метаданных.
+
+        Технические кандидаты и причины отклонения пишутся только в файловый
+        лог; в UI уходит одна короткая строка по итогу трека.
+        """
+        query = self._replacement_search_query(entry)
+        if not query:
+            logger.warning(f"[{final_name}] поиск дубля пропущен: нет названия/исполнителя")
+            return None
+
+        errors = []
+        search_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'ignoreerrors': True,
+            'extract_flat': 'in_playlist',
+            'playlistend': 10,
+            'logger': _YtDlpLogAdapter(errors),
+            'socket_timeout': 20,
+            **js_runtime_ydl_opts(),
+        }
+        logger.info(f"[{final_name}] поиск проверенного дубля: {query!r}")
+        try:
+            with yt_dlp.YoutubeDL(search_opts) as ydl:
+                result = ydl.extract_info(f"ytsearch10:{query}", download=False)
+        except Exception as e:
+            logger.warning(f"[{final_name}] поиск дубля не удался: {e}", exc_info=True)
+            return None
+
+        candidates = list((result or {}).get('entries') or [])
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            ok, why = self._verify_replacement_candidate(entry, cand)
+            logger.info(
+                f"[{final_name}] кандидат {cand.get('id')} {cand.get('title')!r} "
+                f"/ {cand.get('channel') or cand.get('uploader')!r} "
+                f"/ {cand.get('duration')}с — "
+                f"{'ПОДХОДИТ' if ok else 'отклонён'}: {why}"
+            )
+            if ok:
+                return cand
+        if errors:
+            logger.warning(f"[{final_name}] ошибки поиска дубля: {errors[-2:]}")
+        logger.info(f"[{final_name}] проверенных дублей не найдено")
+        return None
+
     def download_track(self, entry, playlist_dir, quality):
         """Скачивание одного трека.
 
@@ -265,28 +403,53 @@ class YouTubeDownloader:
 
         success = False
         fail_reason = None
+        downloaded_url = None
+        replacement_used = False
         if track_id:
             video_url = f"https://www.youtube.com/watch?v={track_id}"
+            downloaded_url = video_url
             success, fail_reason = self._try_download(video_url, quality, target_dir, final_name)
         elif url:
+            downloaded_url = url
             success, fail_reason = self._try_download(url, quality, target_dir, final_name)
 
-        # КАК В v1.1.0 по результату: качаем ТОЛЬКО трек по прямой ссылке.
-        # Поиск-фолбэк ytsearch1 отключён: он подставлял первый попавшийся
-        # ролик (каверы, ремиксы, «but better»), из-за чего в папке оказывалась
-        # «шняга» вместо нужного трека. Если прямая ссылка не скачалась —
-        # честно помечаем трек ошибкой, а не подменяем его другим.
+        # Если прямой ролик недоступен (удалён/скрыт/DRM/регион и т.п.),
+        # пробуем найти тот же трек через поиск YouTube. Качаем ТОЛЬКО
+        # кандидата после строгой проверки (название + канал + длительность) —
+        # каверы, ремиксы и чужие загрузки отбрасываются.
+        if (not success and not self.parent.cancel_event.is_set()
+                and self._should_try_verified_replacement(fail_reason)):
+            candidate = self._find_verified_replacement(entry, final_name)
+            if candidate:
+                candidate_id = str(candidate.get('id'))
+                candidate_url = f"https://www.youtube.com/watch?v={candidate_id}"
+                logger.info(f"[{final_name}] прямой трек не скачан ({fail_reason}); "
+                            f"пробую проверенный дубль {candidate_id}")
+                success, new_reason = self._try_download(
+                    candidate_url, quality, target_dir, final_name)
+                if success:
+                    replacement_used = True
+                    downloaded_url = candidate_url
+                    # Обновляем запись, чтобы обложка и теги взялись у
+                    # реально скачанного проверенного ролика.
+                    entry['id'] = candidate_id
+                    entry['url'] = candidate_url
+                    entry['webpage_url'] = candidate_url
+                elif new_reason:
+                    fail_reason = new_reason
 
         if success:
             with self.parent.lock:
                 self.parent.stats["downloaded"] += 1
                 self.parent.downloaded_files.append(file_path)
-            logger.info(f"[{final_name}] скачан: {file_path}")
-            self._log(f"✅ {final_name} — скачан")
+            suffix = " (проверенный дубль)" if replacement_used else ""
+            logger.info(f"[{final_name}] скачан: {file_path}{suffix}")
+            self._log(f"✅ {final_name} — скачан{suffix}")
             # file_done отправляется НЕ здесь, а из Downloader после встраивания
             # обложки и тегов (_process_tags_and_covers): иначе Android-бэкенд
             # копирует в «Загрузки» файл ещё без обложки.
-            final_url = f"https://www.youtube.com/watch?v={track_id}" if track_id else url
+            final_url = downloaded_url or (
+                f"https://www.youtube.com/watch?v={track_id}" if track_id else url)
             if final_url:
                 DB.add_track(title, artist, "ytmusic", final_url, file_path)
             self.parent.gui_queue.put(("track_card", {"title": title, "artist": artist, "source": "ytmusic"}))

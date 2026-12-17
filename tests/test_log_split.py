@@ -51,3 +51,74 @@ def test_ydl_opts_do_not_override_ytdlp_clients():
     for name in ("youtube_source.py", "ytmusic_source.py"):
         text = (root / name).read_text(encoding="utf-8")
         assert "'player_client'" not in text
+
+
+def _towa_entry():
+    return {
+        "id": "JmwumIG1D4o",
+        "title": "Russian Autoprom",
+        "uploader": "Towa - Topic",
+        "channel": "Towa - Topic",
+        "channel_id": "UClFEmi9FSEjoaf7Ft_tOLeg",
+        "duration": 116,
+    }
+
+
+def _towa_candidate(**overrides):
+    cand = {
+        "id": "gljHrxS0z6E",
+        "title": "Russian Autoprom",
+        "uploader": "Towa - Topic",
+        "channel": "Towa - Topic",
+        "channel_id": "UClFEmi9FSEjoaf7Ft_tOLeg",
+        "duration": 116,
+    }
+    cand.update(overrides)
+    return cand
+
+
+def test_verified_replacement_accepts_exact_topic_reupload():
+    from sources.youtube_source import YouTubeDownloader
+
+    entry = _towa_entry()
+    ok, why = YouTubeDownloader._verify_replacement_candidate(entry, _towa_candidate())
+    assert ok, why
+    assert YouTubeDownloader._replacement_search_query(entry) == "Towa Russian Autoprom"
+
+    # Без channel_id сверяем нормализованное имя (Topic/VEVO не мешают).
+    no_cid = {k: v for k, v in entry.items() if k != "channel_id"}
+    cand = {k: v for k, v in _towa_candidate().items()
+            if k not in ("channel_id", "channel", "uploader")}
+    cand.update({"uploader": "Towa", "channel": "Towa"})
+    ok, why = YouTubeDownloader._verify_replacement_candidate(no_cid, cand)
+    assert ok, why
+
+
+def test_verified_replacement_rejects_wrong_tracks():
+    from sources.youtube_source import YouTubeDownloader
+
+    entry = _towa_entry()
+    verify = YouTubeDownloader._verify_replacement_candidate
+
+    ok, _ = verify(entry, _towa_candidate(title="Russian Autoprom (Remix)"))
+    assert not ok
+    ok, _ = verify(entry, _towa_candidate(channel_id="UCvdS9OhZ1KXWHq-QlI7IsZg",
+                                          uploader="xeVer", channel="xeVer"))
+    assert not ok
+    ok, _ = verify(entry, _towa_candidate(duration=39))
+    assert not ok
+    ok, _ = verify(entry, _towa_candidate(id="JmwumIG1D4o"))
+    assert not ok
+    ok, _ = verify(entry, _towa_candidate(live_status="is_live"))
+    assert not ok
+
+
+def test_verified_replacement_only_for_unavailable_reasons():
+    from sources.youtube_source import YouTubeDownloader
+
+    should = YouTubeDownloader._should_try_verified_replacement
+    assert should("видео недоступно (удалено или скрыто)")
+    assert should("защищено DRM (скачивание запрещено)")
+    assert should("YouTube изменил защиту — попробуйте позже или обновите приложение")
+    assert not should("ошибка сети или соединения")
+    assert not should("нет прав на запись в папку назначения")

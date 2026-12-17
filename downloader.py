@@ -109,6 +109,15 @@ class Downloader:
                 title_safe = clean_filename(entry['title'])
                 video_ids_dict[title_safe] = entry['id']
                 info_by_title[title_safe] = entry
+                # Для каналов вида «Artist - Topic» имя файла содержит
+                # «Artist - Topic - Title», поэтому индексируем и полное имя,
+                # иначе обложка/теги для такого трека не находились.
+                artist_val = entry.get('artist') or entry.get('uploader') or ''
+                title_val = entry.get('track') or entry.get('title')
+                full_name = (clean_filename(title_val) if " - " in title_val
+                             else clean_filename(f"{artist_val} - {title_val}"))
+                video_ids_dict[full_name] = entry['id']
+                info_by_title[full_name] = entry
 
         # ФИКС: обрабатываем только файлы, скачанные В ЭТОЙ сессии, а не все
         # файлы в папке — иначе при каждой загрузке заново перебивались бы теги
