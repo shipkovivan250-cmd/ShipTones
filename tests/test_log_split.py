@@ -35,3 +35,19 @@ def test_ytdlp_adapter_goes_to_file_log_only(caplog):
     assert "SABR" in text and "ERROR: [youtube]" in text
     reason = classify_failure_reason(errors=errors)
     assert "защиту" in reason
+
+
+def test_ydl_opts_do_not_override_ytdlp_clients():
+    from pathlib import Path
+    from types import SimpleNamespace
+    from sources.youtube_source import YouTubeDownloader
+
+    parent = SimpleNamespace(settings={"format": "mp3", "quality": "192"},
+                             ffmpeg_path=None)
+    opts = YouTubeDownloader(parent).get_ydl_opts("192", ".", "%(title)s.%(ext)s")
+    assert "extractor_args" not in opts
+
+    root = Path(__file__).resolve().parents[1] / "sources"
+    for name in ("youtube_source.py", "ytmusic_source.py"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert "'player_client'" not in text

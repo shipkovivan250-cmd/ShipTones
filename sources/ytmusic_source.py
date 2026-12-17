@@ -51,12 +51,9 @@ class YouTubeMusicDownloader(YouTubeDownloader):
                 # "Без ограничения" — это None (или -1); 1 оставляем только
                 # для режима "Один трек".
                 'playlistend': 1 if mode == "single" else None,
-                # КАК В v1.1.0: клиенты web/android/tv (см. youtube_source).
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': ['web', 'android', 'tv'],
-                    }
-                },
+                # Клиенты YouTube не переопределяем — дефолты yt-dlp
+                # (см. youtube_source.get_ydl_opts): жёсткий web/android/tv
+                # ловит DRM/SABR-эксперименты.
                 # JS-рантайм для yt-dlp >= 2025.10 (на Android — quickjs).
                 **js_runtime_ydl_opts(),
             }

@@ -115,21 +115,11 @@ class YouTubeDownloader:
             # скачивается медленнее, а качество оказывается ниже. bestaudio/best
             # как раз рассчитан на аудио-only DASH-потоки, поэтому манифесты должны
             # быть доступны.
-            # ФИКС СКОРОСТЫ 2 (клиенты): для клиентов 'web' и 'android' в yt-dlp
-            # (>=2025.11) GVS PO Token обязателен для https/DASH-стримов:
-            # без токена YouTube выдаёт троттлинг до ~50-90 KB/s и 403.
-            # Клиенты 'tv_samsung' и 'visionos' PO-токен НЕ требуют (это
-            # рекомендованные дефолты yt-dlp 2025.11+) — GVS URL без токена качаются
-            # на полной скорости без ретраев. 'web' оставляем последним как fallback.
-            # КАК В v1.1.0: клиенты web/android/tv. Экспериментальные
-            # tv_samsung/visionos (v1.2.6+) к 2026.11 начали массово падать
-            # на прямых ссылках — из-за этого срабатывал ytsearch-фолбэк и
-            # качались «не те» треки (каверы/ремиксы по поиску).
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['web', 'android', 'tv'],
-                }
-            },
+            # Клиенты YouTube: не переопределяем player_client — yt-dlp сам
+            # подбирает актуальный набор клиентов. Жёсткий список
+            # ['web', 'android', 'tv'] (v1.2.18–1.2.21) к 2026.12 стал
+            # попадать на SABR/DRM-эксперименты и падать с «This video is
+            # DRM protected» / «The page needs to be reloaded».
             # ФИКС СКОРОСТЫ: socket_timeout=15 был слишком агрессивным для больших
             # плейлистов и медленных сетей — приводил к лишним ретраям/перезапускам.
             'socket_timeout': 30,
@@ -336,12 +326,7 @@ class YouTubeDownloader:
             if self.parent.cancel_event.is_set():
                 return False, None
 
-            # Вторая попытка — с дефолтным набором клиентов yt-dlp: если
-            # кастомный набор не подошёл (бот-проверка, изменившиеся
-            # требования YouTube), трек всё равно попробуем.
             attempt_opts = dict(opts)
-            if attempt > 0:
-                attempt_opts.pop('extractor_args', None)
             attempt_opts['logger'] = _YtDlpLogAdapter(errors)
 
             try:
@@ -432,14 +417,8 @@ class YouTubeDownloader:
                 # выборки на индексе 0 (срез "1:0" → пусто). "Без ограничения"
                 # — это None; 1 оставляем только для режима "Один трек".
                 'playlistend': 1 if mode == "single" else None,
-                # ФИКС СКОРОСТЫ: без пропуска манифестов DASH/HLS — тот же
-                # формат выбора потока, что и у скачивания (audio-only).
-                # Клиенты — как в get_ydl_opts: web/android/tv (v1.1.0).
-                'extractor_args': {
-                    'youtube': {
-                        'player_client': ['web', 'android', 'tv'],
-                    }
-                },
+                # Клиенты YouTube не переопределяем — дефолты yt-dlp
+                # (см. get_ydl_opts): жёсткий web/android/tv ловит DRM/SABR.
                 # JS-рантайм для yt-dlp >= 2025.10 (на Android — quickjs).
                 **js_runtime_ydl_opts(),
             }
