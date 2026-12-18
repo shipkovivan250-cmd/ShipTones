@@ -86,6 +86,46 @@ class Database:
                 ORDER BY downloaded_at DESC LIMIT 200
             """).fetchall()
 
+    def find_hash_siblings(self, video_id):
+        """Другие записи истории с тем же file_hash, что у трека video_id.
+
+        file_hash — хэш содержимого скачанного файла. Совпадение хэша у двух
+        разных видео означает, что для них был скачан один и тот же файл;
+        это позволяет восстановить оригинальные метаданные удалённого видео,
+        если для парного видео сохранился архивный снимок.
+        """
+        video_id = str(video_id or "").strip()
+        if not video_id:
+            return []
+        with self._conn() as conn:
+            own = conn.execute(
+                "SELECT url, file_hash FROM history "
+                "WHERE (url LIKE ? OR url LIKE ?) AND file_hash != ''",
+                (f"%v={video_id}%", f"%youtu.be/{video_id}%"),
+            ).fetchall()
+            hashes = {row[1] for row in own if row[1]}
+            if not hashes:
+                return []
+            own_urls = {row[0] for row in own}
+            siblings = []
+            for file_hash in hashes:
+                rows = conn.execute(
+                    "SELECT url, title, artist, file_hash, file_path "
+                    "FROM history WHERE file_hash = ?",
+                    (file_hash,),
+                ).fetchall()
+                for url, title, artist, row_hash, file_path in rows:
+                    if url in own_urls:
+                        continue
+                    siblings.append({
+                        "url": url,
+                        "title": title,
+                        "artist": artist,
+                        "file_hash": row_hash,
+                        "file_path": file_path,
+                    })
+            return siblings
+
     def get_track_file(self, track_id):
         """(file_path, title) трека по id — для экспорта/шаринга на Android."""
         with self._conn() as conn:

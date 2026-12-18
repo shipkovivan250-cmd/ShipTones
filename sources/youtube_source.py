@@ -15,6 +15,7 @@ from yt_dlp.utils import DownloadCancelled
 from config import logger, js_runtime_ydl_opts
 from database import DB
 from utils import clean_filename, normalize_url, classify_failure_reason
+from .youtube_archive import fetch_archived_metadata
 
 
 class _YtDlpLogAdapter:
@@ -278,13 +279,119 @@ class YouTubeDownloader:
             "заблокировано", "не найдено",
         ))
 
+    @staticmethod
+    def _extract_youtube_video_id(value):
+        text = str(value or "").strip()
+        if re.fullmatch(r'[A-Za-z0-9_-]{11}', text):
+            return text
+        match = re.search(
+            r'(?:[?&]v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})', text
+        )
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _reference_from_archive(entry, archive_meta):
+        """Собрать эталон для сверки: оригинальные метаданные из архива."""
+        reference = dict(entry or {})
+        if not isinstance(archive_meta, dict):
+            return reference
+        title = str(archive_meta.get("title") or "").strip()
+        author = str(archive_meta.get("author") or "").strip()
+        channel_id = str(archive_meta.get("channel_id") or "").strip()
+        duration = archive_meta.get("duration")
+        if title:
+            reference["title"] = title
+            reference["track"] = title
+        if author:
+            reference["artist"] = author
+            reference["uploader"] = author
+            reference["channel"] = author
+        if channel_id:
+            reference["channel_id"] = channel_id
+        if duration:
+            reference["duration"] = duration
+        if archive_meta.get("description"):
+            reference["_archive_description"] = archive_meta["description"]
+        reference["_archive_url"] = archive_meta.get("archive_url") or ""
+        reference["_archive_timestamp"] = archive_meta.get("archive_timestamp") or ""
+        return reference
+
+    def _recover_reference_metadata(self, entry, final_name):
+        """Восстановить оригинальные метаданные трека для доказательной сверки.
+
+        Источники по убыванию надёжности:
+        1. Архивный снимок самого видео (Wayback Machine).
+        2. Другой трек в истории с ТЕМ ЖЕ file_hash (тот же скачанный файл),
+           для которого архивный снимок есть.
+        Всё пишется только в shiptones.log.
+        """
+        entry = entry or {}
+        video_id = self._extract_youtube_video_id(
+            entry.get("id") or entry.get("url") or entry.get("webpage_url")
+        )
+        if not video_id:
+            return dict(entry), None
+
+        archive_meta = fetch_archived_metadata(video_id)
+        if archive_meta:
+            logger.info(
+                f"[{final_name}] оригинал восстановлен из веб-архива: "
+                f"{archive_meta.get('archive_url')} "
+                f"(снимок {archive_meta.get('archive_timestamp')}) — "
+                f"{archive_meta.get('title')!r} / {archive_meta.get('author')!r} / "
+                f"канал {archive_meta.get('channel_id')!r} / "
+                f"{archive_meta.get('duration')}с"
+            )
+            return self._reference_from_archive(entry, archive_meta), archive_meta
+
+        logger.info(
+            f"[{final_name}] прямых архивных метаданных для {video_id} нет — "
+            f"проверяю историю по одинаковому хэшу файла"
+        )
+        try:
+            siblings = DB.find_hash_siblings(video_id)
+        except Exception as error:
+            logger.warning(f"[{final_name}] поиск двойника в истории не удался: {error}")
+            siblings = []
+        for sibling in siblings:
+            sibling_url = sibling.get("url") or ""
+            sibling_id = self._extract_youtube_video_id(sibling_url)
+            if not sibling_id or sibling_id == video_id:
+                continue
+            sibling_archive = fetch_archived_metadata(sibling_id)
+            if not sibling_archive:
+                continue
+            logger.info(
+                f"[{final_name}] нет снимка для {video_id}, но в истории найден "
+                f"файл-двойник {sibling_id} с тем же file_hash="
+                f"{sibling.get('file_hash')} (сверено по БД) — беру его архивные "
+                f"метаданные: {sibling_archive.get('archive_url')} "
+                f"(снимок {sibling_archive.get('archive_timestamp')}) — "
+                f"{sibling_archive.get('title')!r} / "
+                f"{sibling_archive.get('author')!r} / "
+                f"канал {sibling_archive.get('channel_id')!r} / "
+                f"{sibling_archive.get('duration')}с"
+            )
+            reference = self._reference_from_archive(entry, sibling_archive)
+            reference["_archive_sibling_id"] = sibling_id
+            return reference, sibling_archive
+
+        logger.info(
+            f"[{final_name}] архивные метаданные для {video_id} не найдены "
+            f"(ни напрямую, ни через историю)"
+        )
+        return dict(entry), None
+
     def _find_verified_replacement(self, entry, final_name):
         """Поиск замены недоступному ролику со строгой проверкой метаданных.
 
-        Технические кандидаты и причины отклонения пишутся только в файловый
-        лог; в UI уходит одна короткая строка по итогу трека.
+        Эталоном служат оригинальные метаданные из веб-архива (или из
+        истории по одинаковому хэшу файла). Технические кандидаты и причины
+        отклонения пишутся только в файловый лог; в UI уходит одна короткая
+        строка по итогу трека.
         """
-        query = self._replacement_search_query(entry)
+        reference, archive_meta = self._recover_reference_metadata(entry, final_name)
+        query = self._replacement_search_query(reference)
         if not query:
             logger.warning(f"[{final_name}] поиск дубля пропущен: нет названия/исполнителя")
             return None
@@ -295,15 +402,19 @@ class YouTubeDownloader:
             'no_warnings': True,
             'ignoreerrors': True,
             'extract_flat': 'in_playlist',
-            'playlistend': 10,
+            'playlistend': 20,
             'logger': _YtDlpLogAdapter(errors),
             'socket_timeout': 20,
             **js_runtime_ydl_opts(),
         }
-        logger.info(f"[{final_name}] поиск проверенного дубля: {query!r}")
+        source_note = (
+            f" (эталон из архива: {archive_meta.get('archive_url')})"
+            if archive_meta else ""
+        )
+        logger.info(f"[{final_name}] поиск проверенного дубля: {query!r}{source_note}")
         try:
             with yt_dlp.YoutubeDL(search_opts) as ydl:
-                result = ydl.extract_info(f"ytsearch10:{query}", download=False)
+                result = ydl.extract_info(f"ytsearch20:{query}", download=False)
         except Exception as e:
             logger.warning(f"[{final_name}] поиск дубля не удался: {e}", exc_info=True)
             return None
@@ -312,7 +423,7 @@ class YouTubeDownloader:
         for cand in candidates:
             if not isinstance(cand, dict):
                 continue
-            ok, why = self._verify_replacement_candidate(entry, cand)
+            ok, why = self._verify_replacement_candidate(reference, cand)
             logger.info(
                 f"[{final_name}] кандидат {cand.get('id')} {cand.get('title')!r} "
                 f"/ {cand.get('channel') or cand.get('uploader')!r} "
