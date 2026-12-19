@@ -252,7 +252,7 @@ def main():
     )
     api._window = window
 
-    updater.cleanup_stale_updates()
+    threading.Thread(target=updater.cleanup_startup_leftovers, daemon=True).start()
     if api.settings.get("auto_update_ytdlp"):
         def _auto_update():
             ok, msg = update_ytdlp()

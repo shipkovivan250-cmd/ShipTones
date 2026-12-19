@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import io
 import json
@@ -89,44 +88,11 @@ def test_download_update_verifies_hash_and_size(tmp_path):
         updater.download_update(src.as_uri(), expected_size=len(payload) + 1)
 
 
-def test_apply_update_uses_unicode_powershell_command_and_replaces(tmp_path):
-    new_file = tmp_path / "Новое обновление.exe"
-    new_file.write_bytes(b"NEW-EXE-CONTENT")
-    old_dir = tmp_path / "Загрузки"
-    old_dir.mkdir()
-    old_file = old_dir / "ShipTones.exe"
-    old_file.write_bytes(b"OLD")
-    log_file = tmp_path / "updater.log"
-
-    script = updater._build_apply_script(str(new_file), str(old_file), os.getpid(),
-                                         str(log_file), restart=False)
-    assert "Загрузки" in script and "Новое обновление.exe" in script
-    assert "\ufffd" not in script
-
-    # Запускаем тот же способ передачи, что и в бою: UTF-16LE base64.
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    if sys.platform == "win32":
-        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
-                          "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-        if os.path.isfile(ps):
-            # PID уже завершившегося процесса, чтобы не ждать 90 секунд.
-            dead = subprocess.Popen(["cmd", "/c", "exit"])
-            dead.wait()
-            script = updater._build_apply_script(str(new_file), str(old_file), dead.pid,
-                                                 str(log_file), restart=False)
-            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-            r = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                                "-EncodedCommand", encoded], capture_output=True, timeout=30)
-            assert r.returncode == 0, r.stderr
-            assert old_file.read_bytes() == b"NEW-EXE-CONTENT"
-            assert not new_file.exists()
-            assert "updated" in log_file.read_text(encoding="utf-8", errors="replace")
-
-
-def test_apply_update_spawns_encoded_powershell_with_unicode_path(tmp_path, monkeypatch):
+def test_apply_update_spawns_hidden_self_helper_not_powershell(tmp_path, monkeypatch):
     new_file = tmp_path / "new.exe"
     new_file.write_bytes(b"MZ")
     fake_old = tmp_path / "E" / "Загрузки" / "ShipTones.exe"
+    fake_old.parent.mkdir(parents=True)
     monkeypatch.setattr(updater, "UPDATER_LOG", tmp_path / "updater.log")
     monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
     monkeypatch.setattr(updater.sys, "executable", str(fake_old))
@@ -135,14 +101,89 @@ def test_apply_update_spawns_encoded_powershell_with_unicode_path(tmp_path, monk
                         lambda cmd, **kw: captured.update(cmd=cmd, kw=kw))
     updater.apply_update_and_restart(str(new_file))
     cmd = captured["cmd"]
+    assert cmd[0] == str(fake_old)
+    assert cmd[1] == "--apply-update"
+    assert cmd[2] == str(new_file)
+    assert cmd[3] == str(fake_old)
+    assert not any("powershell" in str(x).lower() for x in cmd)
     flags = captured["kw"]["creationflags"]
     assert flags & 0x08000000  # CREATE_NO_WINDOW
-    assert not (flags & 0x00000008)  # DETACHED_PROCESS ломает Windows PowerShell
-    encoded = cmd[cmd.index("-EncodedCommand") + 1]
-    decoded = base64.b64decode(encoded).decode("utf-16-le")
-    assert str(fake_old) in decoded
-    assert str(new_file) in decoded
-    assert "Start-Process" in decoded
+    assert flags & 0x00000200  # CREATE_NEW_PROCESS_GROUP
+
+
+def test_apply_update_helper_replaces_exe_unicode_path_and_leaves_backup(tmp_path, monkeypatch):
+    old_dir = tmp_path / "Загрузки"
+    old_dir.mkdir()
+    old = old_dir / "ShipTones.exe"
+    old.write_bytes(b"OLD_EXE")
+    new = tmp_path / "новый.exe"
+    new.write_bytes(b"NEW_EXE_DATA")
+    log = tmp_path / "updater.log"
+    monkeypatch.setattr(updater, "UPDATER_LOG", log)
+    dead = subprocess.Popen(["cmd", "/c", "exit"])
+    dead.wait()
+    launched = []
+    monkeypatch.setattr(updater, "_launch_restarted_app", lambda p: launched.append(p))
+
+    rc = updater.run_apply_update_helper(str(new), str(old), str(dead.pid))
+    assert rc == 0
+    assert old.read_bytes() == b"NEW_EXE_DATA"
+    assert not new.exists()
+    assert Path(str(old) + ".update-old").read_bytes() == b"OLD_EXE"
+    assert not Path(str(old) + ".update-new").exists()
+    assert launched == [str(old)]
+    assert "updated" in log.read_text(encoding="utf-8")
+
+
+def test_apply_update_helper_missing_new_keeps_old(tmp_path, monkeypatch):
+    old = tmp_path / "ShipTones.exe"
+    old.write_bytes(b"OLD")
+    monkeypatch.setattr(updater, "UPDATER_LOG", tmp_path / "updater.log")
+    dead = subprocess.Popen(["cmd", "/c", "exit"])
+    dead.wait()
+    launched = []
+    monkeypatch.setattr(updater, "_launch_restarted_app", lambda p: launched.append(p))
+    rc = updater.run_apply_update_helper(str(tmp_path / "missing.exe"), str(old), str(dead.pid))
+    assert rc == 1
+    assert old.read_bytes() == b"OLD"
+    assert not launched
+
+
+def test_cleanup_startup_leftovers_removes_backup_and_staging(tmp_path, monkeypatch):
+    old = tmp_path / "ShipTones.exe"
+    old.write_bytes(b"x")
+    backup = Path(str(old) + ".update-old")
+    backup.write_bytes(b"old")
+    staging = Path(str(old) + ".update-new")
+    staging.write_bytes(b"tmp")
+    monkeypatch.setattr(updater.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(updater.sys, "executable", str(old))
+    monkeypatch.setattr(updater, "cleanup_stale_updates", lambda *a, **k: None)
+    updater.cleanup_startup_leftovers(retries=2)
+    assert not backup.exists()
+    assert not staging.exists()
+
+
+def test_wait_process_exit_waits_for_real_process():
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.3)"])
+    try:
+        assert updater._wait_process_exit(p.pid, 5) is True
+        assert p.poll() is not None
+    finally:
+        if p.poll() is None:
+            p.kill()
+    assert updater._wait_process_exit(999999, 1) is True
+
+
+def test_main_dispatches_apply_update_helper(monkeypatch):
+    import main as main_module
+    captured = {}
+    monkeypatch.setattr(sys, "argv",
+                        ["ShipTones.exe", "--apply-update", "new.exe", "old.exe", "1234"])
+    monkeypatch.setattr(updater, "run_apply_update_helper",
+                        lambda new, old, pid: captured.update(new=new, old=old, pid=pid) or 0)
+    assert main_module.main() == 0
+    assert captured == {"new": "new.exe", "old": "old.exe", "pid": "1234"}
 
 
 def _make_wheel(path, version="2099.1.2", extra_members=None):

@@ -65,11 +65,14 @@ logger = logging.getLogger("ShipTones")
 
 # Обновлённый из PyPI yt-dlp (в .exe встроенный пакет обновить через pip
 # нельзя): подключаем override ДО первого импорта yt_dlp (см. ytdlp_runtime.py).
-try:
-    from ytdlp_runtime import activate_runtime_override
-    activate_runtime_override(DATA_DIR, logger)
-except Exception:
-    logger.exception("Не удалось подключить обновлённый yt-dlp")
+# В служебном режиме --apply-update (скрытый помощник обновления) не трогаем
+# yt_dlp и его распакованные версии, пока старый процесс ещё завершается.
+if not (len(sys.argv) >= 2 and sys.argv[1] == "--apply-update"):
+    try:
+        from ytdlp_runtime import activate_runtime_override
+        activate_runtime_override(DATA_DIR, logger)
+    except Exception:
+        logger.exception("Не удалось подключить обновлённый yt-dlp")
 
 # ============================================================
 # ЗАВИСИМОСТИ
@@ -211,7 +214,7 @@ C_ACCENT = "#3b82f6"
 # с тем же номером (v1.2.0 и т.п.), иначе автообновление не сработает
 # и/или будет бесконечно предлагать "обновиться" на саму себя.
 # ============================================================
-APP_VERSION = "1.2.25"
+APP_VERSION = "1.2.26"
 GITHUB_REPO = "shipkovivan250-cmd/ShipTones"
 
 # ============================================================

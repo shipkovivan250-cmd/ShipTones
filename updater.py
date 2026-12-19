@@ -1,8 +1,8 @@
-import base64
 import glob
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -138,62 +138,146 @@ def download_update(url, on_progress=None, timeout=300, expected_size=0, expecte
         raise
 
 
-def _ps_quote(s):
-    return "'" + str(s).replace("'", "''") + "'"
+def _wait_process_exit(pid, timeout=90):
+    """Ждёт завершения процесса по PID (Windows, без сторонних библиотек)."""
+    if not pid or pid <= 0:
+        return True
+    if sys.platform != "win32":
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return True
+            time.sleep(0.25)
+        return False
+    try:
+        import ctypes
+        SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
+        if not handle:
+            return True  # процесс уже завершён
+        try:
+            res = kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+            return res == WAIT_OBJECT_0
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return True
 
 
-def _build_apply_script(new_exe_path, old_exe_path, pid, log_path, restart=True):
-    """Скрипт PowerShell для замены exe после выхода процесса.
-    Пути передаются внутри -EncodedCommand (UTF-16LE), поэтому кириллица и
-    пробелы в путях (например, E:\\Загрузки\\ShipTones.exe) не ломаются."""
-    restart_line = (
-        f"Start-Process -FilePath {_ps_quote(old_exe_path)} "
-        f"-WorkingDirectory {_ps_quote(os.path.dirname(old_exe_path))}\n"
-        if restart else ""
+def _launch_restarted_app(exe_path):
+    """Запускает обновлённый ShipTones отдельным процессом без консоли."""
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    return subprocess.Popen(
+        [exe_path],
+        cwd=os.path.dirname(exe_path) or None,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
     )
-    return (
-        "$ErrorActionPreference = 'Stop'\n"
-        f"$new = {_ps_quote(new_exe_path)}\n"
-        f"$old = {_ps_quote(old_exe_path)}\n"
-        f"$log = {_ps_quote(log_path)}\n"
-        f"$pidOld = {int(pid)}\n"
-        "function Write-UpdaterLog([string]$m) {\n"
-        "  try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $m) -Encoding UTF8 } catch {}\n"
-        "}\n"
-        "# Ждём завершения старого процесса (до 90 с).\n"
-        "$deadline = (Get-Date).AddSeconds(90)\n"
-        "while ((Get-Process -Id $pidOld -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {\n"
-        "  Start-Sleep -Milliseconds 250\n"
-        "}\n"
-        "$staging = $old + '.update'\n"
-        "$ok = $false\n"
-        "for ($i = 1; $i -le 120; $i++) {\n"
-        "  try {\n"
-        "    Copy-Item -LiteralPath $new -Destination $staging -Force\n"
-        "    if ((Get-Item -LiteralPath $staging).Length -ne (Get-Item -LiteralPath $new).Length) { throw 'size mismatch' }\n"
-        "    Move-Item -LiteralPath $staging -Destination $old -Force\n"
-        "    $ok = $true\n"
-        "    break\n"
-        "  } catch {\n"
-        "    if ($i -eq 120) { Write-UpdaterLog ('replace failed: ' + $_.Exception.Message) }\n"
-        "    Start-Sleep -Milliseconds 500\n"
-        "  }\n"
-        "}\n"
-        "if ($ok) {\n"
-        "  Write-UpdaterLog ('updated ' + $old + ' -> ' + (Get-Item -LiteralPath $old).Length + ' bytes')\n"
-        "  Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue\n"
-        f"  {restart_line}"
-        "} else {\n"
-        "  Write-UpdaterLog 'update apply failed after retries'\n"
-        "  Remove-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue\n"
-        "  exit 1\n"
-        "}\n"
-    )
+
+
+def run_apply_update_helper(new_exe_path, old_exe_path, old_pid):
+    """Служебный режим --apply-update (запускается как копия/экземпляр exe
+    без окна): дожидается выхода старого процесса, атомарно подменяет exe
+    (старый -> .update-old, новый -> старое имя), перезапускает приложение.
+    Старый файл .update-old удалит уже новый процесс при старте."""
+    try:
+        pid = int(old_pid)
+    except (TypeError, ValueError):
+        pid = 0
+    backup = old_exe_path + ".update-old"
+    staging = old_exe_path + ".update-new"
+    _log_updater(f"helper start pid={os.getpid()} wait_old={pid} old={old_exe_path} new={new_exe_path}")
+    try:
+        if pid > 0:
+            _wait_process_exit(pid, 90)
+        if not os.path.isfile(new_exe_path):
+            raise RuntimeError("скачанный файл обновления не найден")
+        # Сначала копируем новый exe рядом со старым: если копирование сорвётся,
+        # установленный exe останется целым.
+        shutil.copyfile(new_exe_path, staging)
+        if os.path.getsize(staging) != os.path.getsize(new_exe_path):
+            raise RuntimeError("размер скопированного обновления не совпадает")
+
+        last_err = None
+        replaced = False
+        for _ in range(120):
+            try:
+                if os.path.exists(backup):
+                    os.remove(backup)
+                os.replace(old_exe_path, backup)
+                try:
+                    os.replace(staging, old_exe_path)
+                except Exception:
+                    try:
+                        os.replace(backup, old_exe_path)
+                    except OSError:
+                        pass
+                    raise
+                replaced = True
+                break
+            except OSError as e:
+                last_err = e
+                time.sleep(0.5)
+        if not replaced:
+            raise RuntimeError(f"не удалось заменить exe: {last_err}")
+
+        try:
+            os.remove(new_exe_path)
+        except OSError:
+            pass
+        _log_updater(f"updated {old_exe_path} -> {os.path.getsize(old_exe_path)} bytes")
+
+        try:
+            _launch_restarted_app(old_exe_path)
+        except Exception as e:
+            _log_updater(f"relaunch failed: {e}; restoring old exe")
+            try:
+                if os.path.exists(backup):
+                    os.replace(backup, old_exe_path)
+                _launch_restarted_app(old_exe_path)
+            except Exception as e2:
+                _log_updater(f"restore/relaunch old failed: {e2}; backup kept: {backup}")
+            return 1
+        return 0
+    except Exception as e:
+        _log_updater(f"helper failed: {e}")
+        try:
+            if os.path.exists(staging):
+                os.remove(staging)
+        except OSError:
+            pass
+        return 1
+
+
+def cleanup_startup_leftovers(retries=80):
+    """Вызывается в фоне при старте: убирает .update-old/.update-new после
+    самообновления и старые временные файлы обновлений."""
+    cleanup_stale_updates()
+    if not getattr(sys, "frozen", False):
+        return
+    exe = sys.executable
+    for suffix in (".update-old", ".update-new"):
+        path = exe + suffix
+        if not os.path.exists(path):
+            continue
+        for _ in range(retries):
+            try:
+                os.remove(path)
+                break
+            except OSError:
+                time.sleep(0.25)
 
 
 def apply_update_and_restart(new_exe_path):
-    """Запускает отдельный PowerShell-помощник: он дожидается выхода текущего
-    процесса, подменяет установленный exe новым и перезапускает приложение.
+    """Запускает скрытый помощник (этот же exe с флагом --apply-update):
+    он дожидается выхода текущего процесса, подменяет установленный exe
+    новым и перезапускает приложение. Никаких PowerShell/консольных окон.
     Вызывающий код должен закрыть окно/выйти из приложения."""
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Автообновление доступно только в собранном .exe, не при запуске из исходников")
@@ -201,31 +285,31 @@ def apply_update_and_restart(new_exe_path):
         raise RuntimeError("Скачанный файл обновления не найден")
 
     current_exe = sys.executable
-    script = _build_apply_script(new_exe_path, current_exe, os.getpid(), str(UPDATER_LOG))
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    # Проверяем права на запись в папку с exe ДО закрытия приложения,
+    # чтобы показать понятную ошибку в UI.
+    probe = current_exe + ".write-test"
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"")
+        os.remove(probe)
+    except OSError:
+        raise RuntimeError(
+            "Нет прав на запись в папку с ShipTones.exe — перенесите exe в папку "
+            "с правами записи (например, Загрузки) или запустите от администратора")
 
-    powershell = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"),
-        "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-    if not os.path.isfile(powershell):
-        powershell = "powershell.exe"
-
-    logger.info(f"update: запуск помощника замены {current_exe} <- {new_exe_path}")
-    _log_updater(f"start replace pid={os.getpid()} old={current_exe} new={new_exe_path}")
+    logger.info(f"update: запуск скрытого помощника замены {current_exe} <- {new_exe_path}")
+    _log_updater(f"start helper pid={os.getpid()} old={current_exe} new={new_exe_path}")
 
     CREATE_NEW_PROCESS_GROUP = 0x00000200
     CREATE_NO_WINDOW = 0x08000000
     try:
-        # DETACHED_PROCESS с Windows PowerShell не работает (молча выходит с кодом 0),
-        # поэтому скрываем консоль через CREATE_NO_WINDOW.
         subprocess.Popen(
-            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+            [current_exe, "--apply-update", new_exe_path, current_exe, str(os.getpid())],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
         )
     except Exception as e:
         logger.exception("update: не удалось запустить помощник замены")
-        _log_updater(f"failed to start replacer: {e}")
+        _log_updater(f"failed to start helper: {e}")
         raise RuntimeError(f"Не удалось запустить установку обновления: {e}")

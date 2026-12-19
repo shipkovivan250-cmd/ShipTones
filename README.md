@@ -145,7 +145,7 @@ pyinstaller --onefile --windowed --name ShipTones --add-data "web:web" --collect
 | `webapp.py` | Мост между интерфейсом и логикой: окно WebView2, JS API |
 | `web/` | Интерфейс (HTML/CSS/JS), запускается внутри `webapp.py` |
 | `downloader.py` | Логика загрузки: диспетчер по источникам, конвертация, теги |
-| `updater.py` | Проверка новой версии на GitHub Releases, скачивание и безопасная замена exe (PowerShell, Unicode-пути) |
+| `updater.py` | Проверка новой версии на GitHub Releases, скачивание и безопасная замена exe скрытым помощником (без консольных окон, Unicode-пути) |
 | `ytdlp_runtime.py` | Обновление yt-dlp в .exe из wheel PyPI и подключение override при старте |
 | `database.py` | SQLite: история загрузок и сохранённые плейлисты |
 | `utils.py` | Вспомогательные функции: поиск дисков, FFmpeg, обложки, хэши |
