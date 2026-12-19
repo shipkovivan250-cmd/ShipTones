@@ -39,6 +39,7 @@ class Api:
         self._downloader = None
         self._download_thread = None
         self._current_target_folder = None
+        self._update_in_progress = False
 
     # ---------------- lookups ----------------
     def get_sources(self):
@@ -97,30 +98,42 @@ class Api:
 
     def update_ytdlp(self):
         ok, msg = update_ytdlp()
+        logger.info(f"update_ytdlp: ok={ok} msg={msg}")
         return {"ok": ok, "msg": msg}
 
     def check_for_update(self):
-        """Вызывается из JS при старте (и по кнопке) — не блокирует ничего,
-        при любой ошибке сети/API просто возвращает None."""
+        """Возвращает данные о новой версии, None (последняя версия) или
+        {"error": "..."} при ошибке сети/API — чтобы UI не показывал ложное
+        «установлена последняя версия»."""
         return updater.check_for_update()
 
-    def install_update(self, url):
+    def install_update(self, url, size=0, sha256=""):
         if self._is_busy():
             return {"error": "Дождитесь окончания текущей загрузки"}
+        if self._update_in_progress:
+            return {"error": "Обновление уже скачивается"}
+        self._update_in_progress = True
 
         def _run():
             try:
+                logger.info(f"update: скачивание обновления {url}")
                 self._emit("update_progress", {"percent": 0, "stage": "download"})
                 path = updater.download_update(
-                    url, on_progress=lambda p: self._emit("update_progress", {"percent": p, "stage": "download"}))
+                    url,
+                    on_progress=lambda p: self._emit("update_progress", {"percent": p, "stage": "download"}),
+                    expected_size=size or 0,
+                    expected_sha256=sha256 or "",
+                )
                 self._emit("update_progress", {"percent": 100, "stage": "installing"})
                 updater.apply_update_and_restart(path)
+                logger.info("update: помощник замены запущен, закрываем приложение")
                 if self._window:
                     self._window.destroy()
                 else:
                     os._exit(0)
             except Exception as e:
                 logger.exception("Update failed")
+                self._update_in_progress = False
                 self._emit("update_error", str(e))
 
         threading.Thread(target=_run, daemon=True).start()
@@ -239,6 +252,7 @@ def main():
     )
     api._window = window
 
+    updater.cleanup_stale_updates()
     if api.settings.get("auto_update_ytdlp"):
         def _auto_update():
             ok, msg = update_ytdlp()

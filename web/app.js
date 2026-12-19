@@ -373,12 +373,18 @@
   }
 
   $("update-ytdlp-btn").addEventListener("click", async (e) => {
-    e.target.disabled = true;
-    e.target.textContent = "Обновление…";
-    const res = await window.pywebview.api.update_ytdlp();
-    toast(res.msg, res.ok ? "success" : "error");
-    e.target.disabled = false;
-    e.target.textContent = "Обновить yt-dlp";
+    const btn = e.target;
+    btn.disabled = true;
+    btn.textContent = "Обновление…";
+    try {
+      const res = await window.pywebview.api.update_ytdlp();
+      toast(res.msg, res.ok ? "success" : "error");
+    } catch (err) {
+      toast("Не удалось обновить yt-dlp", "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Обновить yt-dlp";
+    }
   });
 
   // ---------------- ПРОВЕРКА ОБНОВЛЕНИЙ ПРИЛОЖЕНИЯ (по кнопке, как обновление yt-dlp) ----------------
@@ -388,6 +394,12 @@
     btn.textContent = "Проверка…";
     try {
       const info = await window.pywebview.api.check_for_update();
+      if (info && info.error) {
+        toast(`Не удалось проверить обновления: ${info.error}`, "error");
+        btn.disabled = false;
+        btn.textContent = "Проверить обновления";
+        return;
+      }
       if (!info) {
         toast(`У вас установлена последняя версия${appVersion ? " (v" + appVersion + ")" : ""}`, "success");
         btn.disabled = false;
@@ -395,7 +407,7 @@
         return;
       }
       btn.textContent = "Загрузка… 0%";
-      const res = await window.pywebview.api.install_update(info.url);
+      const res = await window.pywebview.api.install_update(info.url, info.size || 0, info.sha256 || "");
       if (res && res.error) {
         toast(res.error, "error");
         btn.disabled = false;

@@ -72,13 +72,24 @@ def find_ffmpeg():
 def update_ytdlp():
     """Фишка 14: авто-обновление yt-dlp. Возвращает (ok, сообщение)."""
     if getattr(sys, "frozen", False):
-        return False, "в .exe версия yt-dlp зашита — для обновления пересобери exe"
+        try:
+            from config import DATA_DIR
+            from ytdlp_runtime import update_ytdlp_runtime
+            return update_ytdlp_runtime(DATA_DIR, logger)
+        except Exception as e:
+            logger.exception("update_ytdlp failed")
+            return False, f"Не удалось обновить yt-dlp: {e}"
     try:
         r = subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"],
                            capture_output=True, text=True, timeout=180)
         last = (r.stdout or r.stderr or "").strip().splitlines()
-        return r.returncode == 0, (last[-1] if last else "готово")
+        ok = r.returncode == 0
+        msg = last[-1] if last else ("готово" if ok else f"pip завершился с кодом {r.returncode}")
+        if not ok:
+            logger.error(f"update_ytdlp: pip rc={r.returncode}: {r.stderr[-1000:] if r.stderr else ''}")
+        return ok, msg
     except Exception as e:
+        logger.error(f"update_ytdlp: {e}")
         return False, str(e)
 
 def open_folder(path):
